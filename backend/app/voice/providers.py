@@ -94,7 +94,7 @@ def make_llm():
         return CerebrasLLMService(
             api_key=settings.cerebras_api_key,
             settings=CerebrasLLMService.Settings(model=settings.cerebras_model, extra=extra),
-            retry_timeout_secs=6.0,
+            retry_timeout_secs=5.0,
             retry_on_timeout=True,
         )
     raise ValueError(

@@ -44,8 +44,13 @@ def sync_outcome(
     amd_result: str = "human",
     duration_s: int = 0,
     cost_inr: float = 0.0,
+    transcript: list | None = None,
 ) -> None:
-    """Upsert (campaign → contact → attempt) into Supabase for one terminal outcome."""
+    """Upsert (campaign → contact → attempt) into Supabase for one terminal outcome.
+
+    ``transcript`` is the per-call conversation (a list of {ts, role, text}); it lands on the
+    attempt row so the dashboard's Outbound feed can show name · time · outcome · full transcript.
+    """
     if not configured():
         return
     rest = settings.supabase_url.rstrip("/") + "/rest/v1"
@@ -80,10 +85,16 @@ def sync_outcome(
                     "state": state, "last_disposition": disposition, "attempt_count": 1})
                 contact_id = r.json()[0]["id"]
 
-            # attempt row (powers the metrics)
-            c.post(f"{rest}/outbound_call_attempts", headers=h, json={
+            # attempt row (powers the metrics + the per-call feed/transcript)
+            attempt = {
                 "facility_id": fac, "campaign_id": camp_id, "contact_id": contact_id,
                 "answered": answered, "amd_result": amd_result, "disposition": disposition,
-                "duration_s": duration_s, "cost_inr": cost_inr})
+                "duration_s": duration_s, "cost_inr": cost_inr, "transcript": transcript or []}
+            resp = c.post(f"{rest}/outbound_call_attempts", headers=h, json=attempt)
+            if not resp.is_success and "transcript" in attempt:
+                # migration 005 (transcript column) not run yet — still record the outcome so the
+                # dashboard metrics/feed stay correct; the transcript just won't show until migrated.
+                attempt.pop("transcript")
+                c.post(f"{rest}/outbound_call_attempts", headers=h, json=attempt)
     except Exception:  # noqa: BLE001 — never break the call; SQLite remains the source of truth
         logger.warning("Supabase outbound mirror failed (call unaffected)", exc_info=True)

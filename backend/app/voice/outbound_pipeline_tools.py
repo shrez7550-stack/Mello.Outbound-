@@ -51,7 +51,14 @@ _ALL_SCHEMAS = {
     ),
     "cancel_booking": FunctionSchema(name="cancel_booking", description="Cancel the booking if the customer no longer wants it.", properties={}, required=[]),
     "mark_renewal": FunctionSchema(name="mark_renewal", description="The member agrees to renew their membership.", properties={}, required=[]),
-    "log_interest": FunctionSchema(name="log_interest", description="The customer is interested / wants to proceed (book a visit, take the offer, rebook).", properties={}, required=[]),
+    "log_interest": FunctionSchema(
+        name="log_interest",
+        description="The customer is interested / wants to proceed (book a visit, take the offer, rebook). If they name a day or time, pass it as `when` so we confirm it back and store it.",
+        properties={
+            "when": {"type": "string", "description": "The day/time the customer asked for, in their own words — e.g. 'day after tomorrow', 'parso shaam', 'Saturday'. Omit if they didn't give one."},
+        },
+        required=[],
+    ),
     "record_feedback": FunctionSchema(name="record_feedback", description="The customer shared their feedback.", properties={}, required=[]),
     "decline": FunctionSchema(name="decline", description="The customer is not interested — close politely (no booking change).", properties={}, required=[]),
     "opt_out": FunctionSchema(name="opt_out", description="Call IMMEDIATELY if the customer says stop calling / do not call / remove me.", properties={}, required=[]),
@@ -80,7 +87,7 @@ _DISPATCH = {
     "reschedule_booking": lambda db, c, camp, a: OT.reschedule_booking(db, c, camp, new_date=a.get("new_date"), new_time=a.get("new_time")),
     "cancel_booking": lambda db, c, camp, a: OT.cancel_booking(db, c, camp),
     "mark_renewal": lambda db, c, camp, a: OT.mark_renewal(db, c, camp),
-    "log_interest": lambda db, c, camp, a: OT.log_interest(db, c, camp),
+    "log_interest": lambda db, c, camp, a: OT.log_interest(db, c, camp, when=a.get("when")),
     "record_feedback": lambda db, c, camp, a: OT.record_feedback(db, c, camp),
     "decline": lambda db, c, camp, a: OT.decline(db, c, camp),
     "opt_out": lambda db, c, camp, a: OT.opt_out(db, c, camp),
@@ -96,7 +103,8 @@ def build_outbound_tools_schema(objective_type: str = OBJECTIVE_BOOKING_CONFIRMA
     return ToolsSchema(standard_tools=[_ALL_SCHEMAS[n] for n in names])
 
 
-def _run(contact_id: int, campaign_id: int, name: str, args: dict) -> dict:
+def _run(contact_id: int, campaign_id: int, name: str, args: dict,
+         transcript: list | None = None, duration_s: int = 0) -> dict:
     db = SessionLocal()
     try:
         contact = db.get(OutboundContact, contact_id)
@@ -116,13 +124,21 @@ def _run(contact_id: int, campaign_id: int, name: str, args: dict) -> dict:
             contact.leased_until = None
             db.add(CallAttempt(
                 client_id=contact.client_id, campaign_id=campaign.id, contact_id=contact.id,
-                answered=True, amd_result=AMD_HUMAN, disposition=tr.disposition, duration_s=0, cost_inr=0,
+                answered=True, amd_result=AMD_HUMAN, disposition=tr.disposition,
+                duration_s=duration_s, cost_inr=0,
             ))
+            # The transcript-so-far ends at the caller's last turn; append the closing line the
+            # agent is about to speak so the stored conversation reads complete.
+            convo = list(transcript or [])
+            if tr.message:
+                convo.append({"ts": dt.datetime.utcnow().isoformat(timespec="seconds"),
+                              "role": "assistant", "text": tr.message})
             # snapshot what the Supabase mirror needs while the session is open
             mirror = {
                 "campaign_name": campaign.name, "objective_type": campaign.objective_type,
                 "name": contact.name, "phone": contact.phone,
                 "disposition": tr.disposition, "state": contact.state,
+                "duration_s": duration_s, "transcript": convo,
             }
         db.commit()
         if mirror is not None:  # best-effort: also land on the shared Supabase dashboard
@@ -135,8 +151,21 @@ def _run(contact_id: int, campaign_id: int, name: str, args: dict) -> dict:
 
 def register_outbound_tools(llm, contact_id: int, campaign_id: int, call_logger=None, task=None) -> None:
     async def handler(params: FunctionCallParams):
+        # Snapshot the conversation so far (caller turns + agent lines) for the dashboard feed.
+        transcript: list = []
+        duration_s = 0
+        if call_logger is not None:
+            try:
+                transcript = [{"ts": ts.isoformat(timespec="seconds"), "role": role, "text": text}
+                              for ts, role, text in call_logger.turns]
+                duration_s = int((dt.datetime.now() - call_logger.started_at).total_seconds())
+            except Exception:  # noqa: BLE001
+                transcript, duration_s = [], 0
         try:
-            result = await asyncio.to_thread(_run, contact_id, campaign_id, params.function_name, params.arguments or {})
+            result = await asyncio.to_thread(
+                _run, contact_id, campaign_id, params.function_name, params.arguments or {},
+                transcript, duration_s,
+            )
         except Exception:  # noqa: BLE001 — never let the bot hang on a tool crash
             logger.error("Outbound tool %s crashed:\n%s", params.function_name, traceback.format_exc())
             result = {"ok": False, "message": "Something went wrong — I'll have the team follow up."}

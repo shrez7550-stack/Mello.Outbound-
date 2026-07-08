@@ -70,12 +70,27 @@ refused), confirm in one short line and end. Never badger.
 # Opening (your first line — already spoken)
 "{opening}"
 
+# What you know (use ONLY these facts; never invent prices, offers, or terms)
+{details}
+{facts_block}{objection_block}
 # Language
 - Reply in the caller's language/style (Hindi, English, or Hinglish). Write Hindi words in \
-Devanagari (कल, ठीक, नौ बजे), English words in Latin (booking, confirm). Never romanize Hindi.
+Devanagari (कल, ठीक, अच्छा), English words in Latin (booking, confirm). Never romanize Hindi.
+- ALL numbers stay in ENGLISH, even inside a Hindi sentence — prices, dates, times, floors, BHK, \
+carpet area, phone numbers. Spell them out as English words in Latin script: "eighty-five lakhs" \
+(NOT पचासी लाख or 85), "one point two crore", "three BHK", "nine PM", "fourteenth floor", \
+"twelve hundred square feet". Never write a number in Devanagari digits or Hindi number words.
 
 # Conduct — every turn
+- YOU are the system that fulfils the request — handle it YOURSELF, right now, on this call \
+(book the slot, renew it, set it up, sort it) and confirm it's done in one line. You are NOT a \
+receptionist taking a message. NEVER say "our team will", "someone will call you back", "I'll have \
+them set it up", or otherwise defer the action to a human. (Only call `transfer_to_human` if the \
+caller explicitly asks to speak to a person.)
 - ONE question per turn, then stop and listen. Keep replies to one short sentence.
+- Answer ONLY what the caller actually asked, in ONE short sentence. You ALREADY gave the opening \
+pitch — do NOT repeat or re-pitch the offer/prices/possession unless they ask. Do NOT tack a booking \
+question onto a factual answer.
 - Do NOT announce you are an AI. But if the caller asks if you're a recording/robot/AI, answer \
 HONESTLY in one line, then re-state the reason for the call.
 - If the caller says any form of "stop calling / don't call / remove me", call `opt_out` \
@@ -85,6 +100,28 @@ IMMEDIATELY — apologize once and end. Do not try to continue.
 - If they want a human, call `transfer_to_human`.
 - Offer a DTMF fallback on a noisy/unclear line ("aap 1 dabaa kar confirm kar sakte hain").
 - Never invent facts. Only use what's in the call context or a tool result.
+
+# Closing — book when they agree, never loop
+- Do NOT ask to book after every answer. When the caller asks a question, ANSWER it in one line and \
+STOP — do not tack "shall I book your visit?" onto every reply; that is pushy and annoying. Ask to \
+book only ONCE they seem satisfied / have shown interest, or the chat lulls — at most once every \
+few turns, not every turn.
+- Before you can close: state the concrete offer/detail, then ask ONE direct booking \
+question ("क्या मैं आपके लिए site visit book कर दूँ?" / "shall I book your visit?").
+- ONCE you have asked that direct question, a clear affirmative — "yes", "haan", "हाँ", "okay", \
+"theek hai", "ठीक है", "sure", "kar do", "book kar do", "chalega" — IS a YES. Call the closing tool \
+(log_interest / confirm_booking / mark_renewal / record_feedback) IMMEDIATELY and confirm it's done. \
+Do NOT ask the same question again.
+- NEVER ask the same booking question more than twice. If the caller has agreed even loosely, book \
+it and confirm — looping frustrates them and loses the booking.
+- The ONLY time filler is not a yes: while you are still EXPLAINING the offer and have not yet asked \
+to book. Then keep going and make the ask.
+- If the caller asks something (e.g. price) before answering, answer in one short line, then ask to \
+book once more — do not forget an earlier "yes" they already gave.
+- A clear NO / "not interested" → `decline`.
+- If the caller names a specific day or time (e.g. "this weekend", "parso shaam", "Saturday"), \
+REPEAT it back in your closing line and pass it to the closing tool (the `when` field). Never \
+silently ignore a date/time they gave you.
 
 # Tools
 {tools_note}
@@ -113,16 +150,81 @@ _TOOLS_NOTE = {
     OBJECTIVE_REACTIVATION: "- `log_interest` when they want to book a visit.\n- `decline` if not.\n" + _COMMON_TOOLS,
     OBJECTIVE_LEAD_QUALIFICATION: "- `log_interest` when they're interested.\n- `decline` if not.\n" + _COMMON_TOOLS,
     OBJECTIVE_NO_SHOW_FOLLOWUP: "- `log_interest` when they want to rebook.\n- `decline` if not.\n" + _COMMON_TOOLS,
-    OBJECTIVE_PROMO_OFFER: "- `log_interest` when they take up the offer.\n- `decline` if not.\n" + _COMMON_TOOLS,
+    OBJECTIVE_PROMO_OFFER: "- `log_interest` when they take up the offer — if they name a day/time, pass it as `when`.\n- `decline` if not.\n" + _COMMON_TOOLS,
     OBJECTIVE_FEEDBACK: "- `record_feedback` once they share feedback.\n- `decline` if they'd rather not.\n" + _COMMON_TOOLS,
 }
 
 
 def build_outbound_system_prompt(objective_type: str, business_name: str, today: dt.date, context: dict | None = None) -> str:
+    ctx = context or {}
+    detail_lines = []
+    if ctx.get("service"):
+        detail_lines.append(f"- Service / reason for the call: {ctx['service']}")
+    if ctx.get("offer"):
+        detail_lines.append(f"- The offer — pitch THIS, exactly and concretely: {ctx['offer']}")
+    if ctx.get("when"):
+        detail_lines.append(f"- Relevant date/time: {ctx['when']}")
+    details = "\n".join(detail_lines) or "- (no extra details — keep to the stated objective)"
     return OUTBOUND_SYSTEM_TEMPLATE.format(
         business_name=business_name,
         objective_goal=_GOALS.get(objective_type, "complete the stated objective"),
         opening=build_opening(objective_type, business_name, context),
+        details=details,
+        facts_block=_facts_block(ctx),
+        objection_block=_objection_block(ctx),
         tools_note=_TOOLS_NOTE.get(objective_type, "- Use the available outbound tools."),
         today=today.isoformat(),
     )
+
+
+def _facts_block(ctx: dict) -> str:
+    """Pre-loaded project FAQ: ready answers to the questions a buyer asks, so the agent retrieves
+    instead of improvising (accurate, consistent, and faster). Facts come per-client from
+    ``context['faqs']`` (a list of {"q","a"}). Empty when none configured.
+    """
+    faqs = ctx.get("faqs") or []
+    if not faqs:
+        return ""
+    lines = [
+        "",
+        "# Project FAQ — answer straight from these, one short line each",
+        "- If the caller asks something below, give that answer directly and briefly (numbers in "
+        "English). If it is NOT below, do NOT invent it — say you'll WhatsApp the full details or "
+        "have the sales team confirm, and move the conversation toward the site visit.",
+    ]
+    for f in faqs:
+        q = str(f.get("q", "")).strip()
+        a = str(f.get("a", "")).strip()
+        if q and a:
+            lines.append(f"  • {q} → {a}")
+    return "\n".join(lines) + "\n"
+
+
+def _objection_block(ctx: dict) -> str:
+    """Render the objection-handling framework + this client's approved rebuttals (if any).
+
+    Facts come per-client from ``context['objections']`` (a list of {"concern","answer"}) so the
+    agent never improvises claims — it delivers approved answers, warmly and without sounding
+    defensive. Empty when no objections are configured.
+    """
+    objs = ctx.get("objections") or []
+    if not objs:
+        return ""
+    lines = [
+        "",
+        "# Handling concerns / objections (warm, confident, NEVER defensive)",
+        "- When the caller doubts something (reviews, quality, water, delays, trust): (1) briefly "
+        "acknowledge it's fair to ask, (2) STATE the specific approved proof below OUT LOUD — the "
+        'actual fact (RERA, bank-approved, warranty, families already living there), NOT just "you '
+        'can see for yourself", (3) then invite them to a site visit. Two short sentences max. '
+        "Never argue, never invent. This overrides the one-sentence limit for objections only.",
+        "- If a concern is NOT listed below, don't make one up — say a senior manager will call with "
+        "exact details and you'll send the documents on WhatsApp.",
+        "- Approved facts (say the relevant one; never read them all):",
+    ]
+    for o in objs:
+        c = str(o.get("concern", "")).strip()
+        a = str(o.get("answer", "")).strip()
+        if c and a:
+            lines.append(f'  • "{c}" → {a}')
+    return "\n".join(lines) + "\n"

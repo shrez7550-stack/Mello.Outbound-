@@ -16,8 +16,18 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
 from pipecat.serializers.twilio import TwilioFrameSerializer
+from pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy import (
+    SpeechTimeoutUserTurnStopStrategy,
+)
+from pipecat.turns.user_turn_strategies import (
+    UserTurnStrategies,
+    default_user_turn_start_strategies,
+)
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams, FastAPIWebsocketTransport
 
 from app.booking.service import BookingService
@@ -78,7 +88,9 @@ async def run_twilio_call(websocket) -> None:
             audio_in_enabled=True,
             audio_out_enabled=True,
             add_wav_header=False,
-            vad_analyzer=SileroVADAnalyzer(params=VADParams(start_secs=0.2, stop_secs=0.6)),
+            # start_secs low so barge-in registers fast — the agent stops almost instantly when the
+            # caller starts talking over it (0.1s of speech triggers the interruption).
+            vad_analyzer=SileroVADAnalyzer(params=VADParams(start_secs=0.1, stop_secs=0.5)),
             serializer=serializer,
         ),
     )
@@ -92,7 +104,17 @@ async def run_twilio_call(websocket) -> None:
         tools=build_outbound_tools_schema(objective),
     )
     call_logger = CallLogger(client_id, phone)
-    aggregators = LLMContextAggregatorPair(context)
+    # Turn-taking: the pipecat default stop strategy is the ML Smart-Turn-v3 model, which adds
+    # ~1.2s of "think time" after every caller utterance AND a 5–8s cold load on the first call.
+    # For a phone demo that reads as heavy lag. Swap it for a deterministic VAD+timeout stop:
+    # end the caller's turn 0.4s after VAD reports silence — snappy and predictable, no ML.
+    user_params = LLMUserAggregatorParams(
+        user_turn_strategies=UserTurnStrategies(
+            start=default_user_turn_start_strategies(),
+            stop=[SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.4)],
+        ),
+    )
+    aggregators = LLMContextAggregatorPair(context, user_params=user_params)
     user_agg = aggregators.user()
     assistant_agg = aggregators.assistant()
 
@@ -117,8 +139,9 @@ async def run_twilio_call(websocket) -> None:
 
     @llm.event_handler("on_completion_timeout")
     async def _on_llm_timeout(_service):
-        # Cerebras free tier occasionally stalls — speak a short filler instead of dead air.
-        await task.queue_frames([TTSSpeakFrame("One moment.")])
+        # Cerebras free tier occasionally stalls — speak a natural filler instead of dead air
+        # (a human sales rep would say exactly this while looking something up).
+        await task.queue_frames([TTSSpeakFrame("Ek second, main check karti hoon.")])
 
     spoke = False
 

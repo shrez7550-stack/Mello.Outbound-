@@ -56,7 +56,7 @@ def _persist_optout(session, contact, reason: str) -> None:
 
 def confirm_booking(session, contact, campaign) -> ToolResult:
     """Caller confirms the existing booking — goal achieved."""
-    return ToolResult(True, "Perfect — aapki booking confirm hai. Dhanyavaad! 🙏", end_call=True, disposition=DISPOSITION_CONFIRMED)
+    return ToolResult(True, "Perfect — aapki booking confirm hai. Dhanyavaad!", end_call=True, disposition=DISPOSITION_CONFIRMED)
 
 
 def reschedule_booking(session, contact, campaign, *, new_date: str, new_time: str) -> ToolResult:
@@ -98,7 +98,7 @@ def cancel_booking(session, contact, campaign) -> ToolResult:
 def opt_out(session, contact, campaign, *, reason: str = "caller requested") -> ToolResult:
     """Honor 'stop calling' IMMEDIATELY: persist to the permanent DNC list, apologize, end."""
     _persist_optout(session, contact, reason)
-    return ToolResult(True, "Zaroor — main aapko dobara call nahi karungi. Aapka din shubh ho! 🙏", end_call=True, disposition=DISPOSITION_OPT_OUT)
+    return ToolResult(True, "Zaroor — main aapko dobara call nahi karungi. Aapka din shubh ho!", end_call=True, disposition=DISPOSITION_OPT_OUT)
 
 
 def log_callback(session, contact, campaign, *, when_hint: str | None = None) -> ToolResult:
@@ -124,9 +124,22 @@ def mark_renewal(session, contact, campaign) -> ToolResult:
     return ToolResult(True, "Great — I'll send you the renewal link on WhatsApp. Thank you!", end_call=True, disposition=DISPOSITION_CONFIRMED)
 
 
-def log_interest(session, contact, campaign) -> ToolResult:
-    """Reactivation / lead-qualification / no-show / promo: customer is interested / wants to proceed."""
-    return ToolResult(True, "Perfect — I'll have our team set that up for you. Thank you!", end_call=True, disposition=DISPOSITION_CONFIRMED)
+def log_interest(session, contact, campaign, *, when: str | None = None) -> ToolResult:
+    """Reactivation / lead-qualification / no-show / promo: customer is interested / wants to proceed.
+
+    If the caller named a day/time (``when``), store it on the contact and echo it back in the close
+    so they know their specific request was captured — and keep the close honest (a WhatsApp confirms
+    the actual slot; we don't claim a firm booking that this objective can't make).
+    """
+    when = (when or "").strip()
+    if when:
+        ctx = dict(contact.context_json or {})
+        ctx["preferred_when"] = when
+        contact.context_json = ctx  # reassign so SQLAlchemy sees the JSON change and persists it
+        msg = f"Perfect — {when} ke liye note kar liya. WhatsApp par aapko slot confirm karne ka message aa jaayega. Dhanyavaad!"
+    else:
+        msg = "Perfect — maine aapki interest note kar li. WhatsApp par confirmation aa jaayega. Dhanyavaad!"
+    return ToolResult(True, msg, end_call=True, disposition=DISPOSITION_CONFIRMED)
 
 
 def record_feedback(session, contact, campaign) -> ToolResult:
