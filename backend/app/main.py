@@ -312,3 +312,50 @@ try:  # pragma: no cover
     importlib.import_module("app.voice.phone_call")  # warm import (don't rebind the name `app`)
 except Exception:  # noqa: BLE001
     pass
+
+
+async def _keep_pipeline_warm() -> None:
+    """Pre-load models + keep the Sarvam/Cerebras connections HOT so every call greets in ~2s
+    instead of paying the ~17s cold start (Silero load + Sarvam STT websocket connect + first TTS).
+
+    Runs once at boot, then re-warms every 4 minutes — because idle connections go cold in ~10
+    minutes, which is exactly what turned a warm 2.3s greeting back into a 5s+ one mid-session.
+    """
+    import asyncio
+
+    from openai import AsyncOpenAI
+
+    # Silero VAD: load the model ONCE (it caches process-wide, so per-call load drops ~3.4s -> ~1s).
+    try:
+        from pipecat.audio.vad.silero import SileroVADAnalyzer
+        from pipecat.audio.vad.vad_analyzer import VADParams
+
+        SileroVADAnalyzer(params=VADParams(start_secs=0.1, stop_secs=0.5))
+    except Exception:  # noqa: BLE001
+        pass
+
+    llm = AsyncOpenAI(api_key=settings.cerebras_api_key, base_url="https://api.cerebras.ai/v1")
+    while True:
+        # Cerebras: keep the LLM connection hot (kills the first-token cold start on turn 1).
+        try:
+            await llm.chat.completions.create(
+                model=settings.cerebras_model,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=1,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        # Sarvam: keep DNS/TLS warm — the STT websocket connect is the single biggest cold cost (~9s).
+        try:
+            async with httpx.AsyncClient(timeout=5) as h:
+                await h.get("https://api.sarvam.ai/")
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(240)
+
+
+@app.on_event("startup")
+async def _launch_keep_warm() -> None:  # pragma: no cover
+    import asyncio
+
+    asyncio.create_task(_keep_pipeline_warm())

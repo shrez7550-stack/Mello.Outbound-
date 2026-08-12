@@ -90,13 +90,34 @@ def make_llm():
         # retry_timeout_secs wraps each completion in asyncio.wait_for; retry_on_timeout retries
         # once instead of hanging silently. Without these, a slow/stuck Cerebras turn produces dead
         # air on the call (the caller hears nothing and says "Hello?"). See on_completion_timeout
-        # in bot.py, which speaks a short filler if a turn still times out.
-        return CerebrasLLMService(
+        # in phone_call.py, which speaks a short filler if a turn still times out.
+        # 2.5s (was 5.0): the Cerebras free tier stalls sporadically at 6s+; a healthy turn returns
+        # in <1s, so if the first token hasn't arrived by 2.5s the call is stalling — abandon it and
+        # retry (the retry usually returns in <1s). This roughly halves the worst-case reply lag.
+        # NOTE: the durable fix is a paid/faster LLM key — this only softens the free-tier stalls.
+        common = dict(
             api_key=settings.cerebras_api_key,
-            settings=CerebrasLLMService.Settings(model=settings.cerebras_model, extra=extra),
-            retry_timeout_secs=5.0,
+            # max_completion_tokens=90 caps replies to ~one short sentence — a hard backstop behind
+            # the prompt's brevity rule, so a runaway long reply can't blow up v3 TTS latency.
+            settings=CerebrasLLMService.Settings(
+                model=settings.cerebras_model, extra=extra, max_completion_tokens=90
+            ),
+            retry_timeout_secs=2.5,
             retry_on_timeout=True,
         )
+        # If Sarvam is configured, use it as an LLM fallback: on a Cerebras stall/error the turn
+        # retries on Sarvam so the caller gets a reply instead of dead air (Sarvam is slower — a
+        # safety net, not the primary). Set LLM_FALLBACK_SARVAM=false to disable.
+        if settings.sarvam_api_key and settings.llm_fallback_sarvam:
+            from app.voice.fallback_llm import CerebrasSarvamFallbackLLM
+
+            return CerebrasSarvamFallbackLLM(
+                fallback_api_key=settings.sarvam_api_key,
+                fallback_base_url=settings.sarvam_base_url,
+                fallback_model=settings.sarvam_llm_model,
+                **common,
+            )
+        return CerebrasLLMService(**common)
     raise ValueError(
         f"Unknown LLM_PROVIDER: {settings.llm_provider!r} (use sarvam|cerebras|google|anthropic|groq)"
     )
@@ -121,6 +142,15 @@ def make_tts():
             voice_id=settings.sarvam_voice_id,
             params=SarvamTTSService.InputParams(language=settings.sarvam_language),
         )
+    if provider == "fish":
+        if not settings.fish_api_key:
+            raise RuntimeError("TTS_PROVIDER=fish but FISH_API_KEY is empty. Add it to backend/.env.")
+        from pipecat.services.fish.tts import FishAudioTTSService
+
+        kwargs = {"api_key": settings.fish_api_key, "model_id": settings.fish_model}
+        if settings.fish_voice_id:  # Fish reference_id (voice model); omit for the default voice
+            kwargs["reference_id"] = settings.fish_voice_id
+        return FishAudioTTSService(**kwargs)
     if provider == "elevenlabs":
         from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 

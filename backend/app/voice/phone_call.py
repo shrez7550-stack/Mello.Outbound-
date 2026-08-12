@@ -7,6 +7,7 @@ dashboard. Triggered only via the allowlisted /clients/{id}/test-call endpoint.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
@@ -38,6 +39,7 @@ from app.voice.call_logger import CallLogger
 from app.voice.outbound_pipeline_tools import build_outbound_tools_schema, register_outbound_tools
 from app.voice.outbound_prompts import build_opening, build_outbound_system_prompt
 from app.voice.providers import make_llm, make_stt, make_tts
+from app.voice.scripted_llm_wrapper import ScriptedLLMWrapper
 
 
 def _resolve_target(contact_id: int | None):
@@ -88,8 +90,11 @@ async def run_twilio_call(websocket) -> None:
             audio_in_enabled=True,
             audio_out_enabled=True,
             add_wav_header=False,
-            # start_secs low so barge-in registers fast — the agent stops almost instantly when the
-            # caller starts talking over it (0.1s of speech triggers the interruption).
+            # Barge-in is VAD-driven (raw audio, no STT dependency). start_secs=0.1 is the
+            # ORIGINAL responsive value — the agent registers speech fast so short/quick caller
+            # replies aren't clipped or missed. (Raising it to 0.3 to filter backchannels was a
+            # mistake: it made VAD wait too long, so short turns were dropped as transcript=None and
+            # the caller heard dead air. Responsiveness matters more than backchannel filtering.)
             vad_analyzer=SileroVADAnalyzer(params=VADParams(start_secs=0.1, stop_secs=0.5)),
             serializer=serializer,
         ),
@@ -97,6 +102,10 @@ async def run_twilio_call(websocket) -> None:
 
     stt = make_stt()
     llm = make_llm()
+    # Script mode: if the contact has script_mode=true in context, wrap the LLM to return
+    # hardcoded responses instead — zero latency, perfect grammar, ideal for demos/recordings.
+    if ctx.get("script_mode"):
+        llm = ScriptedLLMWrapper(llm, objective, ctx)
     tts = make_tts()
 
     context = LLMContext(
@@ -104,14 +113,23 @@ async def run_twilio_call(websocket) -> None:
         tools=build_outbound_tools_schema(objective),
     )
     call_logger = CallLogger(client_id, phone)
-    # Turn-taking: the pipecat default stop strategy is the ML Smart-Turn-v3 model, which adds
-    # ~1.2s of "think time" after every caller utterance AND a 5–8s cold load on the first call.
-    # For a phone demo that reads as heavy lag. Swap it for a deterministic VAD+timeout stop:
-    # end the caller's turn 0.4s after VAD reports silence — snappy and predictable, no ML.
+    # Turn-taking:
+    #  * START — pipecat default [VAD, Transcription]: VAD starts the caller's turn on raw audio, so
+    #    Mello stops the instant they talk over her. Reliable STOPPING matters most on a phone call;
+    #    backchannel filtering is handled by VAD start_secs above (duration), NOT by counting
+    #    transcribed words (Sarvam gives no interim transcripts, so a word gate can't stop her during
+    #    overlap — that approach was tried and reverted).
+    #  * STOP — the default stop strategy is the ML Smart-Turn-v3 model, which adds ~1.2s of "think
+    #    time" after every caller utterance AND a 5–8s cold load on the first call — reads as heavy
+    #    lag on a phone demo. Swap it for a deterministic VAD+timeout: end the caller's turn 0.4s
+    #    after VAD reports silence — snappy and predictable, no ML.
     user_params = LLMUserAggregatorParams(
         user_turn_strategies=UserTurnStrategies(
             start=default_user_turn_start_strategies(),
-            stop=[SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.4)],
+            # 0.2 (was 0.4): end the caller's turn faster after they stop → the LLM starts ~0.2s
+            # sooner. Sarvam STT already does its own endpointing, so a long extra wait here is
+            # redundant latency the caller feels.
+            stop=[SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.2)],
         ),
     )
     aggregators = LLMContextAggregatorPair(context, user_params=user_params)
@@ -151,6 +169,21 @@ async def run_twilio_call(websocket) -> None:
         if spoke:
             return
         spoke = True
+        # Warm the LLM's actual connection in the background while the greeting plays (~6s), so the
+        # FIRST real reply isn't cold. Cold turn-1 was ~3.9s vs ~0.8s warm — that gap is pure
+        # TLS/connection setup on the per-call client, and the greeting gives us free time to pay it.
+        _client_obj = getattr(llm, "_client", None)
+        if _client_obj is not None:
+            async def _warm_llm():
+                try:
+                    await _client_obj.chat.completions.create(
+                        model=settings.cerebras_model,
+                        messages=[{"role": "user", "content": "hi"}],
+                        max_tokens=1,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            asyncio.create_task(_warm_llm())
         opening = build_opening(objective, business, ctx)
         context.messages.append({"role": "assistant", "content": opening})
         call_logger.log_turn("assistant", opening)

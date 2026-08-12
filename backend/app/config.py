@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     # "anthropic" (Claude), "groq"
     llm_provider: str = "google"
 
+    # When main LLM is Cerebras, use Sarvam's LLM as a fallback on timeout/error (safety net vs
+    # dead air; Sarvam is slower so it only fires when Cerebras fails). Needs SARVAM_API_KEY.
+    llm_fallback_sarvam: bool = True
+
     # Google Gemini (default LLM — free tier, no card)
     google_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash-lite"  # higher free-tier daily quota + lower latency than flash
@@ -100,6 +104,12 @@ class Settings(BaseSettings):
     # correctly (the demo is English-first); switch to "hi-IN" if the caller mainly speaks Hindi.
     sarvam_stt_language: str = "en-IN"
 
+    # Fish Audio (TTS) — swap-in to A/B against Sarvam. Set TTS_PROVIDER=fish + FISH_API_KEY.
+    # model: "s2-pro" (best) or "s1"; voice = a Fish Audio reference_id (voice model); blank = default voice.
+    fish_api_key: str = ""
+    fish_model: str = "s2-pro"
+    fish_voice_id: str = ""   # Fish reference_id; leave blank for Fish's default voice
+
     # ElevenLabs (TTS)
     elevenlabs_api_key: str = ""
     elevenlabs_model: str = "eleven_flash_v2_5"
@@ -115,9 +125,12 @@ class Settings(BaseSettings):
     exotel_subdomain: str = ""
 
     # WhatsApp BSP (M4)
-    whatsapp_provider: str = "interakt"
+    whatsapp_provider: str = "interakt"   # "meta" = WhatsApp Cloud API; "interakt" = old stub path
     whatsapp_api_key: str = ""
     whatsapp_base_url: str = ""
+    # Meta WhatsApp Cloud API (trial): the confirmation message on a booked/interested outcome.
+    whatsapp_phone_number_id: str = ""    # Meta test/prod sender's Phone Number ID
+    whatsapp_access_token: str = ""       # Meta access token (temp 24h for trial, or permanent)
 
     # --- Free-credit / usage monitor (app/voice/usage.py) ---
     # Daily free-tier ceilings used to gauge how close you are to running out. 0 = "unknown / don't

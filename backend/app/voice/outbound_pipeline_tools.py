@@ -113,6 +113,7 @@ def _run(contact_id: int, campaign_id: int, name: str, args: dict,
             return {"ok": False, "message": "Sorry, I lost the booking details on my side."}
         tr = _DISPATCH[name](db, contact, campaign, args or {})
         mirror = None
+        fire_confirmation = False
         if tr.disposition is not None:  # terminal — record it so the dashboard updates
             contact.attempt_count += 1
             contact.last_disposition = tr.disposition
@@ -122,6 +123,7 @@ def _run(contact_id: int, campaign_id: int, name: str, args: dict,
             )
             contact.state = decision.state
             contact.leased_until = None
+            fire_confirmation = decision.fire_confirmation
             db.add(CallAttempt(
                 client_id=contact.client_id, campaign_id=campaign.id, contact_id=contact.id,
                 answered=True, amd_result=AMD_HUMAN, disposition=tr.disposition,
@@ -144,6 +146,13 @@ def _run(contact_id: int, campaign_id: int, name: str, args: dict,
         if mirror is not None:  # best-effort: also land on the shared Supabase dashboard
             from app.voice.supabase_sync import sync_outcome
             sync_outcome(**mirror)
+        if fire_confirmation:  # positive outcome -> send the WhatsApp confirmation
+            try:
+                from app.voice import outbox
+                with SessionLocal() as db2:
+                    outbox.send_confirmation(db2, db2.get(OutboundContact, contact_id), db2.get(Campaign, campaign_id))
+            except Exception:  # noqa: BLE001 — never let WhatsApp break the call
+                pass
         return {"ok": tr.ok, "message": tr.message, "done": tr.end_call}
     finally:
         db.close()

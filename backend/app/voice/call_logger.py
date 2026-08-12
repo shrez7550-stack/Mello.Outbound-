@@ -69,6 +69,10 @@ class CallLogger:
         text = (text or "").strip()
         if not text:
             return
+        # Skip a consecutive duplicate — the opening gets logged both explicitly (on connect) and
+        # again by the assistant aggregator when its TTS finishes; it's spoken once, log it once.
+        if self.turns and self.turns[-1][1] == role and self.turns[-1][2] == text:
+            return
         ts = dt.datetime.now()
         self.turns.append((ts, role, text))
         if language:
