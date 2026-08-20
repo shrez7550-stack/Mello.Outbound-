@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from app.config import settings
 
+from pipecat.services.tts_service import TextAggregationMode
+
 
 def make_stt():
     """Speech-to-text. Project stack is Sarvam (set STT_PROVIDER=sarvam once SARVAM_API_KEY exists).
@@ -119,7 +121,12 @@ def make_tts():
             api_key=settings.sarvam_api_key,
             model=settings.sarvam_tts_model,
             voice_id=settings.sarvam_voice_id,
-            params=SarvamTTSService.InputParams(language=settings.sarvam_language),
+            text_aggregation_mode=TextAggregationMode.TOKEN,
+            params=SarvamTTSService.InputParams(
+                language=settings.sarvam_language,
+                min_buffer_size=20,
+                max_chunk_length=150,
+                ),
         )
     if provider == "elevenlabs":
         from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
