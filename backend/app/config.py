@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     twilio_from_number: str = ""      # your Twilio (trial) number, E.164 e.g. +1XXXXXXXXXX
     public_base_url: str = ""         # your public https tunnel (ngrok), e.g. https://ab12.ngrok-free.app
     # HARD SAFETY: the /test-call endpoint may dial ONLY numbers in this list (your verified mobile).
+    # Where failure alerts are POSTed (Slack/Teams incoming webhook, or your own endpoint).
+    # Blank = log only. Alerting never blocks a call, so an unreachable webhook is harmless.
+    alert_webhook_url: str = ""
+
     outbound_test_numbers: str = ""   # comma-separated E.164, e.g. +9198XXXXXXXX
 
     # LLM provider selection: "cerebras" (1M tok/day free, fastest), "google" (free Gemini),

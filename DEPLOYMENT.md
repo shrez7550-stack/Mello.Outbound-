@@ -119,6 +119,65 @@ around the clock — outside the calling window it simply places nothing and tel
 curl "https://<host>/clients/1/campaigns/1/report.csv?date=2026-08-22" -o interested.csv
 ```
 
+## Hot-lead routing
+
+Configure on the campaign's `script_params`. Both mechanisms are supported, so switching is config,
+not a rewrite:
+
+```json
+{
+  "transfer": {
+    "mode": "transfer",
+    "primary": "8655056512",
+    "fallback": "9653679703",
+    "hours_start": "18:00",
+    "hours_end": "21:00"
+  }
+}
+```
+
+| mode | Behaviour |
+|---|---|
+| `transfer` | Bridge the live call: ring `primary`, then `fallback`, and if neither answers hand the caller **back to the agent** to book an appointment |
+| `notify` | Finish the call ourselves and alert immediately — no live bridge |
+| `off` | Neither; the daily report is the only handoff (default) |
+
+Outside `hours_start`–`hours_end` a transfer is automatically downgraded to a notification, because
+ringing an unattended phone in front of an interested customer is worse than not trying.
+
+## Watching for silent failure
+
+A trial runs unattended in the evening. These are the failures that produce nothing while looking
+fine, so they are alerted on: the carrier rejecting calls, nobody answering at all (a flagged caller
+ID), a stall during calling hours, and the budget running out.
+
+```bash
+curl "https://<host>/clients/1/alerts?notify=true"
+```
+
+Set `ALERT_WEBHOOK_URL` to a Slack/Teams incoming webhook to have them delivered; without it they
+are logged only. Poll it on a timer alongside the tick. Alerting never raises into the call path —
+a missed notification is bad, a crashed dialer is worse.
+
+## Retention and deletion
+
+The client asked for a deletion timeline and written confirmation. Both are endpoints, and both
+default to a dry run because deletion is irreversible.
+
+```bash
+# Routine: drop call data past its retention window
+curl -X POST "https://<host>/clients/1/retention/purge?retention_days=30&dry_run=false"
+
+# End of trial, client did not proceed — returns written confirmation text
+curl -X POST "https://<host>/clients/1/data-deletion" \
+  -H "Content-Type: application/json" \
+  -d '{"confirm_client_id": 1, "dry_run": false}'
+```
+
+> **The do-not-call list is deliberately retained through deletion.** Wiping it would mean calling
+> the exact people who asked us to stop on the next import. The confirmation text says so — it is a
+> point to explain to the client, not an omission to hide.
+
 ## Pre-flight checklist
 
 - [ ] `DATABASE_URL` points at Postgres (not SQLite)

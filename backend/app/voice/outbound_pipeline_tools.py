@@ -73,7 +73,10 @@ _COMMON = ["opt_out", "log_callback", "wrong_number", "transfer_to_human"]
 # Which tools each objective's prompt actually references — MUST stay in sync with
 # outbound_prompts._TOOLS_NOTE (the prompt-vs-schema regression test enforces this).
 _OBJECTIVE_TOOLS = {
-    OBJECTIVE_BOOKING_CONFIRMATION: ["confirm_booking", "reschedule_booking", "cancel_booking", *_COMMON],
+    # "decline" is distinct from "cancel_booking": the customer can refuse to engage without
+    # cancelling anything. Its prompt already names it, so without it here the model has no
+    # way to close a "not interested" call and the objective cannot complete.
+    OBJECTIVE_BOOKING_CONFIRMATION: ["confirm_booking", "reschedule_booking", "cancel_booking", "decline", *_COMMON],
     OBJECTIVE_MEMBERSHIP_RENEWAL: ["mark_renewal", "decline", *_COMMON],
     OBJECTIVE_REACTIVATION: ["log_interest", "decline", *_COMMON],
     OBJECTIVE_LEAD_QUALIFICATION: ["log_interest", "decline", *_COMMON],
@@ -115,20 +118,40 @@ def _run(contact_id: int, campaign_id: int, name: str, args: dict,
         mirror = None
         fire_confirmation = False
         if tr.disposition is not None:  # terminal — record it so the dashboard updates
-            contact.attempt_count += 1
-            contact.last_disposition = tr.disposition
-            decision = dispositions.plan(
-                tr.disposition, attempt_count=contact.attempt_count, max_attempts=campaign.max_attempts,
-                voicemail_count=0, retry_policy=campaign.retry_policy or {}, now=dt.datetime.utcnow(),
+            # When the dialer placed this call it already banked a PENDING attempt row and is
+            # holding the contact in-flight waiting for exactly this outcome. Complete that row
+            # instead of adding a second one — otherwise the campaign double-counts its volume,
+            # its spend and its daily cap, and the pending row later expires as a false failure.
+            from app.voice import dialer
+
+            landed = dialer.complete_pending_for_contact(
+                db, contact.id, disposition=tr.disposition, answered=True,
+                amd_result=AMD_HUMAN, duration_s=duration_s,
             )
-            contact.state = decision.state
-            contact.leased_until = None
-            fire_confirmation = decision.fire_confirmation
-            db.add(CallAttempt(
-                client_id=contact.client_id, campaign_id=campaign.id, contact_id=contact.id,
-                answered=True, amd_result=AMD_HUMAN, disposition=tr.disposition,
-                duration_s=duration_s, cost_inr=0,
-            ))
+            if landed.status == "unknown_call":
+                # No dialer-placed call behind this conversation (mic console, manual /test-call
+                # before the dialer existed) — record it standalone, as before.
+                contact.attempt_count += 1
+                contact.last_disposition = tr.disposition
+                decision = dispositions.plan(
+                    tr.disposition, attempt_count=contact.attempt_count, max_attempts=campaign.max_attempts,
+                    voicemail_count=0, retry_policy=campaign.retry_policy or {}, now=dt.datetime.utcnow(),
+                )
+                contact.state = decision.state
+                contact.leased_until = None
+                fire_confirmation = decision.fire_confirmation
+                db.add(CallAttempt(
+                    client_id=contact.client_id, campaign_id=campaign.id, contact_id=contact.id,
+                    answered=True, amd_result=AMD_HUMAN, disposition=tr.disposition,
+                    duration_s=duration_s, cost_inr=0,
+                ))
+            else:
+                # complete_pending_for_contact already finalized the contact AND fired any
+                # confirmation, so leave fire_confirmation False to avoid a duplicate WhatsApp.
+                try:
+                    db.refresh(contact)
+                except Exception:  # noqa: BLE001 — refresh is a convenience, not a requirement
+                    pass
             # The transcript-so-far ends at the caller's last turn; append the closing line the
             # agent is about to speak so the stored conversation reads complete.
             convo = list(transcript or [])

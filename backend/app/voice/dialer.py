@@ -182,7 +182,6 @@ def complete_attempt(
     carrier's status webhook (no_answer / busy / failed, for calls the bot never got to run).
     Whichever arrives first wins — the loser is a no-op, so this is safe to call twice.
     """
-    now = now or _utcnow()
     attempt = session.scalar(
         select(CallAttempt)
         .where(CallAttempt.provider_call_sid == provider_call_sid)
@@ -191,16 +190,66 @@ def complete_attempt(
     )
     if attempt is None:
         return DialerResult("unknown_call", reason=provider_call_sid)
+    return _complete(
+        session, attempt, disposition=disposition, answered=answered, amd_result=amd_result,
+        duration_s=duration_s, cost_inr=cost_inr, now=now,
+    )
+
+
+def complete_pending_for_contact(
+    session,
+    contact_id: int,
+    *,
+    disposition: str,
+    answered: bool = True,
+    amd_result: str = AMD_HUMAN,
+    duration_s: int = 0,
+    cost_inr: float = 0.0,
+    now: dt.datetime | None = None,
+) -> DialerResult:
+    """Complete the call the dialer placed for this contact, if there is one still open.
+
+    The bot knows which *contact* it is talking to, not the carrier's call id. Routing its outcome
+    through here means one placed call produces exactly one attempt row — otherwise the bot banks a
+    second row and the campaign double-counts its volume, its spend and its daily cap.
+    """
+    attempt = session.scalar(
+        select(CallAttempt)
+        .where(CallAttempt.contact_id == contact_id, CallAttempt.disposition.is_(None))
+        .order_by(CallAttempt.id.desc())
+        .limit(1)
+    )
+    if attempt is None:
+        return DialerResult("unknown_call", contact_id)
+    return _complete(
+        session, attempt, disposition=disposition, answered=answered, amd_result=amd_result,
+        duration_s=duration_s, cost_inr=cost_inr, now=now,
+    )
+
+
+def _complete(
+    session,
+    attempt: CallAttempt,
+    *,
+    disposition: str,
+    answered: bool,
+    amd_result: str,
+    duration_s: int,
+    cost_inr: float,
+    now: dt.datetime | None,
+) -> DialerResult:
+    """Shared completion body — one placed call resolves exactly once, whoever reports it."""
+    now = now or _utcnow()
     if attempt.disposition:  # already landed by the other reporter
         return DialerResult("already_completed", attempt.contact_id, disposition=attempt.disposition)
 
     contact = session.get(OutboundContact, attempt.contact_id)
     campaign = session.get(Campaign, attempt.campaign_id)
     if contact is None or campaign is None:
-        return DialerResult("unknown_call", reason=provider_call_sid)
+        return DialerResult("unknown_call", reason=attempt.provider_call_sid)
 
     res = DialResult(
-        provider_call_sid=provider_call_sid,
+        provider_call_sid=attempt.provider_call_sid or "",
         answered=answered,
         amd_result=amd_result,
         disposition=disposition,

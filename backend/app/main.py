@@ -422,6 +422,64 @@ def campaign_tick(client_id: int, campaign_id: int, db: Session = Depends(get_se
     }
 
 
+@app.get("/clients/{client_id}/alerts")
+def list_alerts(client_id: int, notify: bool = False, db: Session = Depends(get_session)):
+    """Health of this client's live campaigns — what is silently going wrong, if anything.
+
+    A scheduler can poll this with ``notify=true`` during trial hours; delivery is best-effort and
+    can never break a running campaign.
+    """
+    from app.voice import alerts as alerts_mod
+
+    found = alerts_mod.check_all(db, client_id)
+    delivery = alerts_mod.deliver(found) if notify else None
+    return {
+        "client_id": client_id,
+        "count": len(found),
+        "alerts": [a.as_dict() for a in found],
+        "delivery": delivery,
+    }
+
+
+@app.post("/clients/{client_id}/retention/purge")
+def purge_old_data(
+    client_id: int,
+    retention_days: int = 30,
+    dry_run: bool = True,
+    db: Session = Depends(get_session),
+):
+    """Delete call data past its retention window. Defaults to a dry run — deletion is irreversible."""
+    from app.voice import retention
+
+    receipt = retention.purge_expired(db, client_id, retention_days=retention_days, dry_run=dry_run)
+    return receipt.as_dict()
+
+
+class DataDeletionRequest(BaseModel):
+    # Deleting a client's entire list is irreversible, so it cannot happen by accident: the caller
+    # must name the client they mean, and it stays a dry run until explicitly confirmed.
+    confirm_client_id: int
+    dry_run: bool = True
+
+
+@app.post("/clients/{client_id}/data-deletion")
+def delete_client_data(client_id: int, body: DataDeletionRequest, db: Session = Depends(get_session)):
+    """Remove every contact and call record for a client, and return written confirmation.
+
+    This is the "we did not proceed after the trial" path. The do-not-call list is deliberately
+    retained — deleting it would mean calling the very people who asked us to stop.
+    """
+    from app.voice import retention
+
+    if body.confirm_client_id != client_id:
+        raise HTTPException(
+            status_code=400,
+            detail="confirm_client_id must match the client in the path — refusing to delete.",
+        )
+    receipt = retention.delete_client_data(db, client_id, dry_run=body.dry_run)
+    return {**receipt.as_dict(), "confirmation_text": receipt.as_text()}
+
+
 @app.post("/clients/{client_id}/campaigns/{campaign_id}/contacts/import")
 async def import_campaign_contacts(
     client_id: int,
