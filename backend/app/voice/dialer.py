@@ -22,11 +22,13 @@ from sqlalchemy import func, or_, select
 
 from app.db.models import (
     AMD_HUMAN,
+    AMD_UNKNOWN,
     AMD_VOICEMAIL,
     CONTACT_EXHAUSTED,
     CONTACT_IN_FLIGHT,
     CONTACT_PENDING,
     CONTACT_SKIPPED,
+    DISPOSITION_FAILED,
     DISPOSITION_VOICEMAIL,
     CallAttempt,
     Campaign,
@@ -48,7 +50,9 @@ _PERMANENT_SKIP = {REASON_OPTED_OUT, REASON_NO_CONSENT}
 
 @dataclass
 class DialerResult:
-    status: str  # dialed | skipped | blocked | no_eligible | budget_exhausted
+    # dialed | dialing | completed | already_completed | failed | skipped | blocked
+    # | no_eligible | budget_exhausted | unknown_call
+    status: str
     contact_id: int | None = None
     disposition: str | None = None
     reason: str | None = None
@@ -72,8 +76,17 @@ def _next_candidate(session, campaign: Campaign, now: dt.datetime) -> OutboundCo
     )
 
 
-def run_once(session, campaign: Campaign, provider: TelephonyProvider | None = None, now: dt.datetime | None = None) -> DialerResult:
-    """Try to place exactly one call for this campaign. Returns what happened."""
+def run_once(
+    session,
+    campaign: Campaign,
+    provider: TelephonyProvider | None = None,
+    now: dt.datetime | None = None,
+    lease_seconds: int | None = None,
+) -> DialerResult:
+    """Try to place exactly one call for this campaign. Returns what happened.
+
+    With a real carrier the returned status is ``dialing`` (outcome pending), not ``dialed``.
+    """
     provider = provider or SimulatedProvider()
     now = now or _utcnow()
 
@@ -101,12 +114,37 @@ def run_once(session, campaign: Campaign, provider: TelephonyProvider | None = N
 
     # Claim the contact so no other worker can pick it (progressive + idempotent).
     contact.state = CONTACT_IN_FLIGHT
-    contact.leased_until = now + dt.timedelta(seconds=LEASE_SECONDS)
+    contact.leased_until = now + dt.timedelta(seconds=lease_seconds or LEASE_SECONDS)
     session.flush()
 
-    result = provider.place_call(to=contact.phone, context=contact.context_json or {})
+    try:
+        result = provider.place_call(
+            to=contact.phone,
+            context=contact.context_json or {},
+            contact_id=contact.id,
+            campaign_id=campaign.id,
+        )
+    except Exception as exc:  # carrier refused before the phone ever rang
+        # Never leave a claimed contact stranded in-flight: bank it as a failed attempt so the
+        # normal retry policy decides what happens next.
+        failed = DialResult(
+            provider_call_sid="", answered=False, amd_result=AMD_UNKNOWN,
+            disposition=DISPOSITION_FAILED, duration_s=0, cost_inr=0.0,
+        )
+        _record_attempt(session, campaign, contact, failed, DISPOSITION_FAILED, now)
+        _finalize_contact(session, campaign, contact, DISPOSITION_FAILED, now)
+        session.commit()
+        return DialerResult("failed", contact.id, disposition=DISPOSITION_FAILED, reason=str(exc)[:200])
+
+    if not result.completed:
+        # Real call: the phone is only ringing. Park a pending attempt and keep the contact
+        # in-flight — complete_attempt() finishes it when the outcome actually lands.
+        _record_attempt(session, campaign, contact, result, None, now)
+        session.commit()
+        return DialerResult("dialing", contact.id)
+
     disposition = _resolve_disposition(session, campaign, contact, result)
-    _record_attempt(session, campaign, contact, result, disposition)
+    _record_attempt(session, campaign, contact, result, disposition, now)
     _finalize_contact(session, campaign, contact, disposition, now)
     campaign.spent_inr = float(campaign.spent_inr or 0) + float(result.cost_inr)
     session.commit()
@@ -122,7 +160,108 @@ def run_campaign(session, campaign: Campaign, provider: TelephonyProvider | None
         out.append(r)
         if r.status in ("no_eligible", "budget_exhausted", "blocked"):
             break
+        if r.status == "dialing":
+            break  # real call is live — progressive means we wait for it to complete
     return out
+
+
+def complete_attempt(
+    session,
+    provider_call_sid: str,
+    *,
+    disposition: str,
+    answered: bool = True,
+    amd_result: str = AMD_HUMAN,
+    duration_s: int = 0,
+    cost_inr: float = 0.0,
+    now: dt.datetime | None = None,
+) -> DialerResult:
+    """Land the outcome of a real call that ``run_once`` left pending.
+
+    Two independent sources report an outcome: the bot (a conversational disposition) and the
+    carrier's status webhook (no_answer / busy / failed, for calls the bot never got to run).
+    Whichever arrives first wins — the loser is a no-op, so this is safe to call twice.
+    """
+    now = now or _utcnow()
+    attempt = session.scalar(
+        select(CallAttempt)
+        .where(CallAttempt.provider_call_sid == provider_call_sid)
+        .order_by(CallAttempt.id.desc())
+        .limit(1)
+    )
+    if attempt is None:
+        return DialerResult("unknown_call", reason=provider_call_sid)
+    if attempt.disposition:  # already landed by the other reporter
+        return DialerResult("already_completed", attempt.contact_id, disposition=attempt.disposition)
+
+    contact = session.get(OutboundContact, attempt.contact_id)
+    campaign = session.get(Campaign, attempt.campaign_id)
+    if contact is None or campaign is None:
+        return DialerResult("unknown_call", reason=provider_call_sid)
+
+    res = DialResult(
+        provider_call_sid=provider_call_sid,
+        answered=answered,
+        amd_result=amd_result,
+        disposition=disposition,
+        duration_s=duration_s,
+        cost_inr=cost_inr,
+    )
+    # Same ordering as the synchronous path: resolve, write the attempt, then finalize the contact.
+    final = _resolve_disposition(session, campaign, contact, res)
+    attempt.answered = answered
+    attempt.amd_result = amd_result
+    attempt.disposition = final
+    attempt.duration_s = duration_s
+    attempt.cost_inr = cost_inr
+    _finalize_contact(session, campaign, contact, final, now)
+    campaign.spent_inr = float(campaign.spent_inr or 0) + float(cost_inr)
+    session.commit()
+    return DialerResult("completed", contact.id, disposition=final)
+
+
+def reclaim_expired_leases(session, now: dt.datetime | None = None) -> list[int]:
+    """Rescue contacts stranded in-flight past their lease and return the ids rescued.
+
+    A call whose outcome never arrives (worker died, webhook lost, carrier silent) would otherwise
+    pin the contact in-flight forever and stall the campaign. We bank it as a failed attempt so the
+    normal retry policy decides what happens next.
+    """
+    now = now or _utcnow()
+    stranded = session.scalars(
+        select(OutboundContact).where(
+            OutboundContact.state == CONTACT_IN_FLIGHT,
+            OutboundContact.leased_until.is_not(None),
+            OutboundContact.leased_until <= now,
+        )
+    ).all()
+
+    rescued: list[int] = []
+    for contact in stranded:
+        campaign = session.get(Campaign, contact.campaign_id)
+        if campaign is None:
+            continue
+        pending = session.scalar(
+            select(CallAttempt)
+            .where(CallAttempt.contact_id == contact.id, CallAttempt.disposition.is_(None))
+            .order_by(CallAttempt.id.desc())
+            .limit(1)
+        )
+        if pending is not None:
+            pending.disposition = DISPOSITION_FAILED
+            pending.amd_result = AMD_UNKNOWN
+        else:
+            _record_attempt(
+                session, campaign, contact,
+                DialResult("", False, AMD_UNKNOWN, DISPOSITION_FAILED, 0, 0.0),
+                DISPOSITION_FAILED, now,
+            )
+        _finalize_contact(session, campaign, contact, DISPOSITION_FAILED, now)
+        rescued.append(contact.id)
+
+    if rescued:
+        session.commit()
+    return rescued
 
 
 def _resolve_disposition(session, campaign: Campaign, contact: OutboundContact, res: DialResult) -> str:
@@ -141,13 +280,26 @@ def _resolve_disposition(session, campaign: Campaign, contact: OutboundContact, 
     return amd.decide(res.amd_result, voicemail_count=vm_count, voicemail_max=vm_max).disposition
 
 
-def _record_attempt(session, campaign: Campaign, contact: OutboundContact, res: DialResult, disposition: str) -> None:
+def _record_attempt(
+    session,
+    campaign: Campaign,
+    contact: OutboundContact,
+    res: DialResult,
+    disposition: str | None,
+    now: dt.datetime | None = None,
+) -> None:
+    """Bank one attempt row. ``disposition=None`` = call placed, outcome still pending.
+
+    ``placed_at`` is stamped from the dialer's clock rather than the database's, so the daily-volume
+    and per-contact-per-day counts are computed against the same instant the gate used.
+    """
     session.add(
         CallAttempt(
             client_id=contact.client_id,
             campaign_id=campaign.id,
             contact_id=contact.id,
             provider_call_sid=res.provider_call_sid,
+            placed_at=now or _utcnow(),
             answered=res.answered,
             amd_result=res.amd_result,
             disposition=disposition,

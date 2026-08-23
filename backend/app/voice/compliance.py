@@ -31,8 +31,41 @@ REASON_DLT_UNREGISTERED = "dlt_unregistered"
 REASON_OPTED_OUT = "opted_out"
 REASON_NO_CONSENT = "no_consent"
 REASON_OUTSIDE_WINDOW = "outside_window"
+REASON_OUTSIDE_DAYS = "outside_calling_days"
 REASON_MAX_ATTEMPTS = "max_attempts"
 REASON_DAILY_CAP = "daily_cap"
+
+# Monday=0 … Sunday=6, matching datetime.weekday().
+_WEEKDAY_NAMES = {
+    "mon": 0, "monday": 0, "tue": 1, "tues": 1, "tuesday": 1, "wed": 2, "weds": 2, "wednesday": 2,
+    "thu": 3, "thur": 3, "thurs": 3, "thursday": 3, "fri": 4, "friday": 4, "sat": 5, "saturday": 5,
+    "sun": 6, "sunday": 6,
+}
+
+
+def parse_calling_days(raw) -> set[int] | None:
+    """Turn ``["mon","tue"]`` (or ``[0,1]``) into weekday numbers. None = every day allowed.
+
+    Clients specify calling days in words ("Monday to Thursday"), and a typo must not silently widen
+    the schedule — an unrecognized name is dropped, and an all-unrecognized list means "no days",
+    which the gate treats as blocked rather than "all days".
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, (str, int)):
+        raw = [raw]
+    days: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, int):
+            if 0 <= item <= 6:
+                days.add(item)
+            continue
+        key = str(item).strip().lower()
+        if key in _WEEKDAY_NAMES:
+            days.add(_WEEKDAY_NAMES[key])
+    return days
 
 
 @dataclass(frozen=True)
@@ -54,8 +87,12 @@ def evaluate(
     max_attempts: int,
     attempts_today: int,
     daily_cap: int,
+    calling_days: set[int] | None = None,
 ) -> GateResult:
-    """Pure gate. Deny-first, most-important checks first."""
+    """Pure gate. Deny-first, most-important checks first.
+
+    ``calling_days`` (weekday numbers, Monday=0) restricts which DAYS may be dialed; None = any day.
+    """
     if contact_state != CONTACT_PENDING:
         return GateResult(False, REASON_NOT_PENDING)
     if not dlt_registered:
@@ -64,6 +101,8 @@ def evaluate(
         return GateResult(False, REASON_OPTED_OUT)
     if not consent_basis:
         return GateResult(False, REASON_NO_CONSENT)
+    if calling_days is not None and now_local.weekday() not in calling_days:
+        return GateResult(False, REASON_OUTSIDE_DAYS)
     t = now_local.time()
     in_window = window_start <= t <= window_end if window_start <= window_end else (t >= window_start or t <= window_end)
     if not in_window:
@@ -105,7 +144,9 @@ def is_dial_eligible(session, contact, campaign: Campaign | None = None, now: dt
         or 0
     ) > 0
 
-    daily_cap = int((campaign.script_params or {}).get("daily_cap", settings.outbound_daily_cap))
+    params = campaign.script_params or {}
+    daily_cap = int(params.get("daily_cap", settings.outbound_daily_cap))
+    calling_days = parse_calling_days(params.get("calling_days"))
 
     return evaluate(
         now_local=now_local,
@@ -119,4 +160,5 @@ def is_dial_eligible(session, contact, campaign: Campaign | None = None, now: dt
         max_attempts=campaign.max_attempts,
         attempts_today=_attempts_today(session, contact, now_local, tz),
         daily_cap=daily_cap,
+        calling_days=calling_days,
     )

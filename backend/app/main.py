@@ -8,7 +8,7 @@ from __future__ import annotations
 import datetime as dt
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
@@ -33,7 +33,18 @@ from app.booking.schemas import (
 from app.booking.service import BookingService
 from app.config import settings
 from app.db.base import get_session
-from app.db.models import CONTACT_PENDING, Campaign, OutboundContact
+from app.db.models import (
+    AMD_HUMAN,
+    AMD_UNKNOWN,
+    CONTACT_PENDING,
+    CONTACT_SKIPPED,
+    DISPOSITION_BUSY,
+    DISPOSITION_FAILED,
+    DISPOSITION_NO_ANSWER,
+    Campaign,
+    OptOut,
+    OutboundContact,
+)
 from app.voice import metrics as outbound_metrics
 from app.voice.phone import normalize_phone
 from app.voice.schemas import CampaignMetrics, CampaignSummary, OutboundContactRow
@@ -302,6 +313,177 @@ def test_call(client_id: int, body: TestCallRequest, db: Session = Depends(get_s
     if resp.status_code >= 300:
         raise HTTPException(status_code=502, detail=f"Twilio error {resp.status_code}: {resp.text[:300]}")
     return {"call_sid": resp.json().get("sid"), "to": to, "contact_id": contact.id, "campaign_id": campaign.id}
+
+
+# Carrier's verdict for calls the BOT never got to report on — nobody picked up, the line was busy,
+# the call failed. Without this the contact would sit in-flight until its lease expired, so the
+# campaign would crawl. The bot's own disposition usually lands first; whichever is second is a
+# no-op (see dialer.complete_attempt).
+_TWILIO_STATUS_DISPOSITION = {
+    "no-answer": (DISPOSITION_NO_ANSWER, False),
+    "busy": (DISPOSITION_BUSY, False),
+    "failed": (DISPOSITION_FAILED, False),
+    "canceled": (DISPOSITION_FAILED, False),
+    # "completed" = the call connected. If the bot already reported, this is ignored; if it never
+    # did, the call produced no outcome — retryable rather than silently lost.
+    "completed": (DISPOSITION_FAILED, True),
+}
+
+
+@app.get("/clients/{client_id}/campaigns/{campaign_id}/report")
+def campaign_daily_report(
+    client_id: int,
+    campaign_id: int,
+    date: dt.date | None = None,
+    db: Session = Depends(get_session),
+):
+    """The day's outcome report — how many interested, with name and number."""
+    from app.voice import reporting
+
+    campaign = _owned_campaign(db, client_id, campaign_id)
+    return reporting.daily_report(db, campaign, date).as_dict()
+
+
+@app.get("/clients/{client_id}/campaigns/{campaign_id}/report.csv")
+def campaign_daily_report_csv(
+    client_id: int,
+    campaign_id: int,
+    date: dt.date | None = None,
+    db: Session = Depends(get_session),
+):
+    """The same hot list as a CSV the client can open on a phone."""
+    from app.voice import reporting
+
+    campaign = _owned_campaign(db, client_id, campaign_id)
+    report = reporting.daily_report(db, campaign, date)
+    filename = f"interested-{report.date.isoformat()}.csv"
+    return Response(
+        content=reporting.interested_csv(report),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+class OptOutRequest(BaseModel):
+    phone: str
+    reason: str | None = None
+    source: str = "manual"
+
+
+@app.post("/clients/{client_id}/opt-outs")
+def add_opt_out(client_id: int, body: OptOutRequest, db: Session = Depends(get_session)):
+    """Suppress a number permanently — "remove my number" must take effect immediately.
+
+    Writes the tenant-wide opt-out AND flags every matching contact, so an in-progress campaign
+    stops calling this person even if it never re-reads the opt-out table.
+    """
+    phone = normalize_phone(body.phone)
+    if not phone:
+        raise HTTPException(status_code=400, detail=f"not a valid phone number: {body.phone}")
+
+    existing = db.scalar(select(OptOut).where(OptOut.client_id == client_id, OptOut.phone == phone))
+    if existing is None:
+        db.add(OptOut(client_id=client_id, phone=phone, reason=body.reason, source=body.source))
+
+    suppressed = 0
+    for contact in db.scalars(
+        select(OutboundContact).where(OutboundContact.client_id == client_id, OutboundContact.phone == phone)
+    ).all():
+        contact.dnc = True
+        if contact.state == CONTACT_PENDING:
+            contact.state = CONTACT_SKIPPED
+            contact.last_disposition = "opted_out"
+        suppressed += 1
+
+    db.commit()
+    return {"phone": phone, "already_listed": existing is not None, "contacts_suppressed": suppressed}
+
+
+@app.post("/clients/{client_id}/campaigns/{campaign_id}/tick")
+def campaign_tick(client_id: int, campaign_id: int, db: Session = Depends(get_session)):
+    """Advance one campaign one step — the endpoint a scheduler/cron calls on a timer.
+
+    Safe to call at any hour: the compliance gate decides whether a call may actually happen, so an
+    out-of-hours tick simply reports why it placed nothing.
+    """
+    from app.voice import runner
+    from app.voice.telephony import TwilioProvider
+
+    campaign = _owned_campaign(db, client_id, campaign_id)
+    provider = TwilioProvider() if TwilioProvider.is_configured() else None
+    result = runner.tick(db, campaign, provider)
+    return {
+        "campaign_id": result.campaign_id,
+        "status": result.status,
+        "placed": result.placed,
+        "reclaimed": result.reclaimed,
+        "reason": result.reason,
+        "live_provider": provider is not None,
+    }
+
+
+@app.post("/clients/{client_id}/campaigns/{campaign_id}/contacts/import")
+async def import_campaign_contacts(
+    client_id: int,
+    campaign_id: int,
+    file: UploadFile = File(...),
+    dry_run: bool = False,
+    consent_basis: str = "",
+    db: Session = Depends(get_session),
+):
+    """Load a client's CSV/Excel lead export onto a campaign.
+
+    Default to ``dry_run=true`` when showing a client what we'd call — it reports the same numbers
+    without writing anything.
+    """
+    from app.voice import importer
+
+    campaign = _owned_campaign(db, client_id, campaign_id)
+    raw = await file.read()
+    try:
+        rows = importer.read_table(raw, filename=file.filename or "")
+        leads, report = importer.parse_table(rows)
+    except ValueError as exc:  # unmappable file — tell the client which column is missing
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    report = importer.import_contacts(
+        db, campaign, leads, report=report,
+        consent_basis=consent_basis or importer.DEFAULT_CONSENT,
+        dry_run=dry_run,
+    )
+    return {
+        "campaign_id": campaign.id,
+        "dry_run": dry_run,
+        "rows_read": report.total_rows,
+        "imported": report.imported,
+        "skipped": report.skipped,
+        "skipped_total": report.total_skipped,
+        "examples": report.examples,
+    }
+
+
+@app.post("/twilio/status")
+async def twilio_status(request: Request, db: Session = Depends(get_session)):
+    """Twilio status callback → land the outcome of a call the bot didn't conclude."""
+    form = await request.form()
+    sid = (form.get("CallSid") or "").strip()
+    status = (form.get("CallStatus") or "").strip().lower()
+    if not sid or status not in _TWILIO_STATUS_DISPOSITION:
+        return {"ok": True, "ignored": status or "no-status"}
+
+    disposition, answered = _TWILIO_STATUS_DISPOSITION[status]
+    try:
+        duration = int(form.get("CallDuration") or 0)
+    except ValueError:
+        duration = 0
+
+    from app.voice import dialer
+
+    result = dialer.complete_attempt(
+        db, sid, disposition=disposition, answered=answered,
+        amd_result=AMD_HUMAN if answered else AMD_UNKNOWN, duration_s=duration,
+    )
+    return {"ok": True, "call_sid": sid, "status": status, "result": result.status}
 
 
 # Warm the voice pipeline at startup (~15s once) so the Twilio media WebSocket (/ws/twilio) accepts

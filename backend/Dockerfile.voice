@@ -1,0 +1,39 @@
+# Voice agent image — the service that actually answers and places calls.
+#
+# This is deliberately SEPARATE from ./Dockerfile (the lean REST/dashboard API). They have opposite
+# shapes: the API is small, stateless and horizontally scalable; the voice agent is heavy (torch +
+# onnxruntime for the Silero VAD), holds a long-lived WebSocket per call, and keeps warm in-process.
+# Building one image for both would make every dashboard deploy drag the ML stack along.
+#
+# Python is pinned to 3.12 to match the environment the pipeline is proven on locally — the voice
+# dependency tree (pipecat + torch + onnxruntime) is the fragile part of this image.
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# libgomp1: onnxruntime (Silero VAD). ffmpeg: audio decode paths used by the pipeline.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libgomp1 ffmpeg curl \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements-core.txt requirements.txt ./
+RUN pip install -r requirements.txt
+
+COPY app ./app
+
+EXPOSE 8000
+
+# The platform's own health probe; also proves the app booted before traffic is routed here.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${PORT:-8000}/health" || exit 1
+
+# ONE worker, deliberately: the keep-warm loop and the per-call pipeline hold in-process state, and
+# a second worker would duplicate the warm-up while halving its effect.
+# --proxy-headers/--forwarded-allow-ips: the host terminates TLS in front of us, and the Twilio
+# media stream arrives as a forwarded WebSocket upgrade.
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --proxy-headers --forwarded-allow-ips='*' --timeout-keep-alive 75"]
